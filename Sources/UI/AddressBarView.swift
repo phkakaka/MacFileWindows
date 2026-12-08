@@ -5,16 +5,19 @@ final class AddressBarView: NSView, NSTextFieldDelegate {
     var onSelectBreadcrumb: ((URL) -> Void)?
     var onSubmitPath: ((String) -> Bool)?
     var onCopyPath: (() -> Void)?
+    var onPastePath: (() -> Void)?
     var onTogglePin: (() -> Void)?
 
     private var currentURL: URL = FileManager.default.homeDirectoryForCurrentUser
     private var isEditingPath = false
+    private var editingGuardDeadline: Date = .distantPast
 
     private let breadcrumbScrollView = NSScrollView()
     private let breadcrumbStack = NSStackView()
     private let textField = NSTextField()
-    private let pinButton = NSButton()
-    private let copyButton = NSButton()
+    private let pinButton = FirstMouseButton()
+    private let copyButton = FirstMouseButton()
+    private let pasteButton = FirstMouseButton()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -80,15 +83,30 @@ final class AddressBarView: NSView, NSTextFieldDelegate {
         copyButton.action = #selector(handleCopyPath)
         copyButton.translatesAutoresizingMaskIntoConstraints = false
 
+        // 粘贴路径并前往按钮
+        pasteButton.isBordered = false
+        pasteButton.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "粘贴路径并前往")
+        pasteButton.contentTintColor = Theme.secondaryText
+        pasteButton.toolTip = "粘贴路径并前往 (⌥⌘V)"
+        pasteButton.target = self
+        pasteButton.action = #selector(handlePastePath)
+        pasteButton.translatesAutoresizingMaskIntoConstraints = false
+
         addSubview(breadcrumbScrollView)
         addSubview(textField)
         addSubview(pinButton)
         addSubview(copyButton)
+        addSubview(pasteButton)
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 28),
 
-            copyButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            pasteButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            pasteButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pasteButton.widthAnchor.constraint(equalToConstant: 22),
+            pasteButton.heightAnchor.constraint(equalToConstant: 22),
+
+            copyButton.trailingAnchor.constraint(equalTo: pasteButton.leadingAnchor, constant: -2),
             copyButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             copyButton.widthAnchor.constraint(equalToConstant: 22),
             copyButton.heightAnchor.constraint(equalToConstant: 22),
@@ -135,34 +153,43 @@ final class AddressBarView: NSView, NSTextFieldDelegate {
         )
         pinButton.contentTintColor = isPinned ? Theme.pinColor : Theme.mutedText
         rebuildBreadcrumbs()
-        if isEditingPath {
-            textField.stringValue = currentURL.path
-        }
     }
 
-    func beginEditingPath() {
+    func beginEditingPath(initialText: String? = nil) {
         isEditingPath = true
+        editingGuardDeadline = Date().addingTimeInterval(0.35)
         breadcrumbScrollView.isHidden = true
         textField.isHidden = false
-        textField.stringValue = currentURL.path
+        textField.stringValue = initialText ?? currentURL.path
         updateAppearanceColors()
-        window?.makeFirstResponder(textField)
-        textField.currentEditor()?.selectAll(nil)
+
+        // 延迟到当前 mouseDown / 窗口激活事件循环结束后再锁定 FirstResponder，
+        // 避免从其他应用切回点击地址栏时焦点被瞬时抢回导致立即退出编辑态。
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isEditingPath else { return }
+            self.window?.makeFirstResponder(self.textField)
+            self.textField.currentEditor()?.selectAll(nil)
+        }
     }
 
     func endEditingPath() {
         guard isEditingPath else { return }
         isEditingPath = false
+        editingGuardDeadline = .distantPast
         textField.isHidden = true
         breadcrumbScrollView.isHidden = false
         updateAppearanceColors()
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 
     override func mouseDown(with event: NSEvent) {
         if !isEditingPath {
             beginEditingPath()
         } else {
-            super.mouseDown(with: event)
+            window?.makeFirstResponder(textField)
         }
     }
 
@@ -240,6 +267,14 @@ final class AddressBarView: NSView, NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
+        if isEditingPath && Date() < editingGuardDeadline {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isEditingPath else { return }
+                self.window?.makeFirstResponder(self.textField)
+                self.textField.currentEditor()?.selectAll(nil)
+            }
+            return
+        }
         endEditingPath()
     }
 
@@ -247,8 +282,19 @@ final class AddressBarView: NSView, NSTextFieldDelegate {
         onCopyPath?()
     }
 
+    @objc private func handlePastePath() {
+        onPastePath?()
+    }
+
     @objc private func handleTogglePin() {
         onTogglePin?()
+    }
+}
+
+@MainActor
+private final class FirstMouseButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 }
 
@@ -263,6 +309,10 @@ private final class BreadcrumbClickableView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 
     override func mouseDown(with event: NSEvent) {

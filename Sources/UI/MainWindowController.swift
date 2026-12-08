@@ -308,6 +308,7 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         navBar.addressBar.onSelectBreadcrumb = { [weak self] url in self?.navigate(to: url) }
         navBar.addressBar.onSubmitPath = { [weak self] input in self?.handleSubmittedPath(input) ?? true }
         navBar.addressBar.onCopyPath = { [weak self] in self?.copyCurrentOrSelectedPath() }
+        navBar.addressBar.onPastePath = { [weak self] in self?.pasteAndNavigateFromClipboard() }
         navBar.addressBar.onTogglePin = { [weak self] in
             guard let self else { return }
             self.togglePin(url: self.activeTab.activePane.currentURL)
@@ -1061,6 +1062,36 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(pathToCopy, forType: .string)
         showToast("已复制路径：\(selected.count > 1 ? "\(selected.count) 项" : pathToCopy)")
+    }
+
+    func pasteAndNavigateFromClipboard() {
+        let pasteboard = NSPasteboard.general
+        var rawPath: String?
+
+        if let str = pasteboard.string(forType: .string) {
+            let firstNonEmptyLine = str
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            rawPath = firstNonEmptyLine
+        }
+
+        if rawPath == nil,
+           let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let firstURL = urls.first {
+            rawPath = firstURL.path
+        }
+
+        guard let candidate = rawPath, !candidate.isEmpty else {
+            showToast("剪贴板中没有可粘贴的路径")
+            return
+        }
+
+        if handleSubmittedPath(candidate) {
+            navBar.addressBar.endEditingPath()
+        } else {
+            navBar.addressBar.beginEditingPath(initialText: candidate)
+        }
     }
 
     func toggleQuickLook(for items: [FileItem]) {

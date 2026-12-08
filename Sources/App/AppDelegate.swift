@@ -66,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(.separator())
         editMenu.addItem(makeItem("重命名", action: #selector(menuRename), key: ""))
         editMenu.addItem(makeItem("复制完整路径", action: #selector(menuCopyPath), key: "c", modifiers: [.command, .option]))
+        editMenu.addItem(makeItem("粘贴路径并前往", action: #selector(menuPastePath), key: "v", modifiers: [.command, .option]))
         editMenu.addItem(makeItem("移到废纸篓", action: #selector(menuTrash), key: String(UnicodeScalar(NSBackspaceCharacter)!)))
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
@@ -115,6 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuUndo() { activeWindowController?.performUndo() }
     @objc private func menuRename() { activeWindowController?.beginRenameInActivePane() }
     @objc private func menuCopyPath() { activeWindowController?.copyCurrentOrSelectedPath() }
+    @objc private func menuPastePath() { activeWindowController?.pasteAndNavigateFromClipboard() }
     @objc private func menuTrash() { activeWindowController?.trashSelectedItems() }
     @objc private func menuFocusAddressBar() { activeWindowController?.focusAddressBar() }
     @objc private func menuFocusSearch() { activeWindowController?.focusSearchBar() }
