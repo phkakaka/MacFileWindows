@@ -41,6 +41,7 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
 
     private var primaryLoadTask: Task<Void, Never>?
     private var secondaryLoadTask: Task<Void, Never>?
+    private var deferredBackgroundReloadSides: Set<PaneSide> = []
     private var transferTask: Task<Void, Never>?
     private var toastHideWorkItem: DispatchWorkItem?
     private var quickLookURLs: [URL] = []
@@ -416,6 +417,12 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
             self?.setActivePaneSide(side)
             self?.performRename(item: item, to: newName)
         }
+        vc.actions.onRenameCancel = { [weak self] in
+            guard let self else { return }
+            if self.deferredBackgroundReloadSides.remove(side) != nil {
+                self.reloadPane(side: side, isBackgroundRefresh: true)
+            }
+        }
         vc.actions.onCut = { [weak self] items in
             self?.setActivePaneSide(side)
             ClipboardManager.shared.cut(items.map(\.url))
@@ -500,8 +507,12 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
 
     func navigate(to url: URL, revealURL: URL? = nil, flashReveal: Bool = false) {
         let side = activeTab.activeSide
+        let normalized = url.standardizedFileURL
         mutatePane(side) { pane in
-            pane.history.push(url)
+            if pane.currentURL != normalized {
+                pane.selectedURLs = []
+            }
+            pane.history.push(normalized)
             pane.pendingHighlightURL = revealURL
         }
         exitSearchMode()
@@ -514,6 +525,7 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         var moved = false
         mutatePane(side) { pane in
             if pane.history.goBack() != nil {
+                pane.selectedURLs = []
                 pane.pendingHighlightURL = previous
                 moved = true
             }
@@ -526,6 +538,7 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         var moved = false
         mutatePane(side) { pane in
             if pane.history.goForward() != nil {
+                pane.selectedURLs = []
                 pane.pendingHighlightURL = nil
                 moved = true
             }
@@ -551,25 +564,35 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         }
     }
 
-    func reloadPane(side: PaneSide, flashReveal: Bool = false) {
+    func reloadPane(side: PaneSide, flashReveal: Bool = false, isBackgroundRefresh: Bool = false) {
+        let vc = (side == .primary) ? primaryListVC : secondaryListVC
+        if isBackgroundRefresh && vc.isInlineRenaming {
+            deferredBackgroundReloadSides.insert(side)
+            return
+        }
+
         if side == .primary {
             primaryLoadTask?.cancel()
         } else {
             secondaryLoadTask?.cancel()
         }
 
+        let capturedTabID = activeTabID
         let pane = paneState(for: side)
         let targetURL = pane.currentURL
+        let previousItems = pane.items
         let sortDesc = pane.sortDescriptor
         let hidden = showHiddenFiles
         let revealURL = pane.pendingHighlightURL
         mutatePane(side) { $0.pendingHighlightURL = nil }
 
-        syncChrome()
+        if !isBackgroundRefresh {
+            syncChrome()
+        }
 
         let watcher = (side == .primary) ? primaryWatcher : secondaryWatcher
         watcher.watch(directory: targetURL) { [weak self] in
-            self?.reloadPane(side: side)
+            self?.reloadPane(side: side, isBackgroundRefresh: true)
         }
 
         let task = Task { [weak self] in
@@ -580,20 +603,37 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
                     sortDescriptor: sortDesc
                 )
                 guard !Task.isCancelled, let self else { return }
+                guard self.activeTabID == capturedTabID,
+                      self.paneState(for: side).currentURL == targetURL else {
+                    return
+                }
+                let listVC = (side == .primary) ? self.primaryListVC : self.secondaryListVC
+                if isBackgroundRefresh && listVC.isInlineRenaming {
+                    self.deferredBackgroundReloadSides.insert(side)
+                    return
+                }
+                if isBackgroundRefresh && revealURL == nil && items == previousItems {
+                    return
+                }
                 self.mutatePane(side) { $0.items = items }
                 self.renderPane(side: side, revealURL: revealURL, flashReveal: flashReveal)
-                if side == self.activeTab.activeSide {
+                if !isBackgroundRefresh && side == self.activeTab.activeSide {
                     self.activeListVC.focusTable()
                 }
             } catch {
                 guard !Task.isCancelled, let self else { return }
+                guard self.activeTabID == capturedTabID,
+                      self.paneState(for: side).currentURL == targetURL else {
+                    return
+                }
                 self.mutatePane(side) { $0.items = [] }
                 let vc = (side == .primary) ? self.primaryListVC : self.secondaryListVC
                 vc.update(
                     directoryURL: targetURL,
                     items: [],
                     sortDescriptor: sortDesc,
-                    emptyMessage: error.localizedDescription
+                    emptyMessage: error.localizedDescription,
+                    selectedURLs: []
                 )
                 self.updatePreviewAndStatus()
             }
@@ -631,10 +671,13 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
             isSearchResultMode: false,
             emptyMessage: emptyMsg,
             revealURL: revealURL,
-            flashReveal: flashReveal
+            flashReveal: flashReveal,
+            selectedURLs: pane.selectedURLs
         )
         syncDualPaneHeaders()
-        updatePreviewAndStatus()
+        if side != activeTab.activeSide {
+            updateStatusBar()
+        }
     }
 
     private func syncChrome() {
@@ -1009,12 +1052,15 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
 
     func closeTab(id: UUID) {
         guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let wasActive = (activeTabID == id)
         tabs.remove(at: idx)
-        if activeTabID == id {
+        if wasActive {
             activeTabID = tabs[min(idx, tabs.count - 1)].id
+            exitSearchMode()
+            reloadAllVisiblePanes()
+        } else {
+            syncChrome()
         }
-        exitSearchMode()
-        reloadAllVisiblePanes()
     }
 
     func toggleDualPane() {
@@ -1040,6 +1086,7 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         previewPane.isHidden = !isPreviewVisible
         toolbar.updatePreviewPaneState(isPreviewVisible)
         if isPreviewVisible {
+            updatePreviewAndStatus()
             DispatchQueue.main.async { [weak self] in
                 self?.applySplitPositions()
             }

@@ -9,6 +9,7 @@ struct FileListActions {
     var onGoUp: (() -> Void)?
     var onQuickLook: (([FileItem]) -> Void)?
     var onRenameCommit: ((FileItem, String) -> Void)?
+    var onRenameCancel: (() -> Void)?
     var onCut: (([FileItem]) -> Void)?
     var onCopy: (([FileItem]) -> Void)?
     var onPaste: (() -> Void)?
@@ -38,6 +39,8 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
     private var items: [FileItem] = []
     private var sortDescriptor: FileSortDescriptor = .default
     private var isSearchResultMode: Bool = false
+    private var isUpdatingContent: Bool = false
+    private(set) var isInlineRenaming: Bool = false
     private var clipboardObserver: NSObjectProtocol?
 
     private static let dateFormatter: DateFormatter = {
@@ -236,6 +239,38 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
         view.window?.makeFirstResponder(tableView)
     }
 
+    static func resolveSelectionIndexes(
+        in items: [FileItem],
+        revealURL: URL?,
+        preservedURLs: Set<URL>
+    ) -> (indexes: IndexSet, revealRow: Int?) {
+        if let revealURL {
+            let normalizedRevealPath = DirectoryWatcher.normalizePath(revealURL.standardizedFileURL.path)
+            if let row = items.firstIndex(where: { DirectoryWatcher.normalizePath($0.url.standardizedFileURL.path) == normalizedRevealPath }) {
+                return (IndexSet(integer: row), row)
+            }
+        }
+        guard !preservedURLs.isEmpty else {
+            return (IndexSet(), nil)
+        }
+        let normalizedPaths = Set(preservedURLs.map { DirectoryWatcher.normalizePath($0.standardizedFileURL.path) })
+        var indexes = IndexSet()
+        for (index, item) in items.enumerated()
+            where normalizedPaths.contains(DirectoryWatcher.normalizePath(item.url.standardizedFileURL.path)) {
+            indexes.insert(index)
+        }
+        return (indexes, nil)
+    }
+
+    func selectItems(urls: Set<URL>) {
+        let resolution = Self.resolveSelectionIndexes(in: items, revealURL: nil, preservedURLs: urls)
+        if !resolution.indexes.isEmpty {
+            tableView.selectRowIndexes(resolution.indexes, byExtendingSelection: false)
+        } else {
+            tableView.deselectAll(nil)
+        }
+    }
+
     func update(
         directoryURL: URL,
         items: [FileItem],
@@ -243,9 +278,22 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
         isSearchResultMode: Bool = false,
         emptyMessage: String? = nil,
         revealURL: URL? = nil,
-        flashReveal: Bool = false
+        flashReveal: Bool = false,
+        selectedURLs: Set<URL>? = nil
     ) {
-        self.currentDirectoryURL = directoryURL.standardizedFileURL
+        let previousDirectoryURL = self.currentDirectoryURL
+        let normalizedDirectoryURL = directoryURL.standardizedFileURL
+        let urlsToPreserve: Set<URL>
+        if let selectedURLs {
+            urlsToPreserve = selectedURLs
+        } else if previousDirectoryURL == normalizedDirectoryURL {
+            urlsToPreserve = Set(selectedItems().map(\.url))
+        } else {
+            urlsToPreserve = []
+        }
+
+        isUpdatingContent = true
+        self.currentDirectoryURL = normalizedDirectoryURL
         self.items = items
         self.sortDescriptor = sortDescriptor
         self.isSearchResultMode = isSearchResultMode
@@ -263,15 +311,24 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
             emptyLabel.isHidden = true
         }
 
-        if let revealURL, let row = items.firstIndex(where: { $0.url == revealURL.standardizedFileURL }) {
-            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            tableView.scrollRowToVisible(row)
-            if flashReveal {
-                flashRow(row)
+        let resolution = Self.resolveSelectionIndexes(
+            in: items,
+            revealURL: revealURL,
+            preservedURLs: urlsToPreserve
+        )
+
+        if !resolution.indexes.isEmpty {
+            tableView.selectRowIndexes(resolution.indexes, byExtendingSelection: false)
+            if let revealRow = resolution.revealRow {
+                tableView.scrollRowToVisible(revealRow)
+                if flashReveal {
+                    flashRow(revealRow)
+                }
             }
         } else {
             tableView.deselectAll(nil)
         }
+        isUpdatingContent = false
 
         actions.onSelectionChanged?(selectedItems())
     }
@@ -292,9 +349,18 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
         guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? FileNameCellView else {
             return
         }
-        cell.beginInlineRename(item: item) { [weak self] newName in
-            self?.actions.onRenameCommit?(item, newName)
-        }
+        isInlineRenaming = true
+        cell.beginInlineRename(
+            item: item,
+            onCommit: { [weak self] newName in
+                self?.isInlineRenaming = false
+                self?.actions.onRenameCommit?(item, newName)
+            },
+            onCancel: { [weak self] in
+                self?.isInlineRenaming = false
+                self?.actions.onRenameCancel?()
+            }
+        )
     }
 
     private func refreshCutVisualState() {
@@ -537,6 +603,7 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isUpdatingContent else { return }
         actions.onSelectionChanged?(selectedItems())
     }
 
@@ -583,6 +650,7 @@ private final class FileNameCellView: NSTableCellView, NSTextFieldDelegate {
     private let iconImageView = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private var renameCallback: ((String) -> Void)?
+    private var renameCancelCallback: (() -> Void)?
     private var originalName: String = ""
 
     init(identifier: NSUserInterfaceItemIdentifier) {
@@ -633,8 +701,9 @@ private final class FileNameCellView: NSTableCellView, NSTextFieldDelegate {
         iconImageView.alphaValue = alpha
     }
 
-    func beginInlineRename(item: FileItem, onCommit: @escaping (String) -> Void) {
+    func beginInlineRename(item: FileItem, onCommit: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
         self.renameCallback = onCommit
+        self.renameCancelCallback = onCancel
         self.originalName = item.name
         nameLabel.isEditable = true
         nameLabel.isBezeled = true
@@ -664,12 +733,15 @@ private final class FileNameCellView: NSTableCellView, NSTextFieldDelegate {
         nameLabel.drawsBackground = false
 
         let callback = renameCallback
+        let cancelCallback = renameCancelCallback
         renameCallback = nil
+        renameCancelCallback = nil
 
         if commit && !newValue.isEmpty && newValue != originalName {
             callback?(newValue)
         } else {
             nameLabel.stringValue = originalName
+            cancelCallback?()
         }
     }
 

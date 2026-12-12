@@ -24,8 +24,21 @@ final class PreviewPaneView: NSView {
     private let metaLabel = NSTextField(wrappingLabelWithString: "")
     private let pathButton = NSButton()
 
+    private enum PreviewState: Equatable {
+        case none
+        case directoryOverview(url: URL, count: Int)
+        case singleFile(url: URL, name: String, size: Int64?, dateModified: Date?, kindDescription: String)
+        case singleFolder(url: URL, name: String, dateModified: Date?, isPinned: Bool)
+        case multiple(urls: [URL], directoryURL: URL)
+    }
+
     private var currentPathToCopy: String = ""
     private var folderLoadTask: Task<Void, Never>?
+    private var currentPreviewState: PreviewState = .none
+    private var currentQLPreviewURL: URL?
+    private(set) var previewLoadCount: Int = 0
+
+    var displayedPreviewFileURL: URL? { currentQLPreviewURL }
 
     private static let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -198,10 +211,38 @@ final class PreviewPaneView: NSView {
     }
 
     func update(selectedItems: [FileItem], currentDirectoryURL: URL, directoryItemCount: Int) {
+        let normalizedDirURL = currentDirectoryURL.standardizedFileURL
+        let nextState: PreviewState
+        if selectedItems.isEmpty {
+            nextState = .directoryOverview(url: normalizedDirURL, count: directoryItemCount)
+        } else if selectedItems.count == 1 {
+            let item = selectedItems[0]
+            if item.isFolderForSorting {
+                nextState = .singleFolder(
+                    url: item.url,
+                    name: item.name,
+                    dateModified: item.dateModified,
+                    isPinned: QuickAccessStore.shared.isPinned(item.url)
+                )
+            } else {
+                nextState = .singleFile(
+                    url: item.url,
+                    name: item.name,
+                    size: item.size,
+                    dateModified: item.dateModified,
+                    kindDescription: item.kindDescription
+                )
+            }
+        } else {
+            nextState = .multiple(urls: selectedItems.map(\.url), directoryURL: normalizedDirURL)
+        }
+
+        guard nextState != currentPreviewState else { return }
+        currentPreviewState = nextState
         folderLoadTask?.cancel()
 
         if selectedItems.isEmpty {
-            showDirectoryOverview(currentDirectoryURL, count: directoryItemCount)
+            showDirectoryOverview(normalizedDirURL, count: directoryItemCount)
         } else if selectedItems.count == 1 {
             let item = selectedItems[0]
             if item.isFolderForSorting {
@@ -210,7 +251,7 @@ final class PreviewPaneView: NSView {
                 showSingleFile(item)
             }
         } else {
-            showMultipleSelection(selectedItems, in: currentDirectoryURL)
+            showMultipleSelection(selectedItems, in: normalizedDirURL)
         }
     }
 
@@ -222,7 +263,13 @@ final class PreviewPaneView: NSView {
 
         summaryScrollView.isHidden = true
         qlPreviewView?.isHidden = false
-        qlPreviewView?.previewItem = item.url as NSURL
+        if currentQLPreviewURL == item.url {
+            qlPreviewView?.refreshPreviewItem()
+        } else {
+            currentQLPreviewURL = item.url
+            previewLoadCount += 1
+            qlPreviewView?.previewItem = item.url as NSURL
+        }
 
         var metaLines: [String] = ["大小：\(item.formattedSize)"]
         if let mod = item.dateModified {
@@ -235,14 +282,21 @@ final class PreviewPaneView: NSView {
         setCopyablePath(item.url.path)
     }
 
+    private func clearQLPreviewIfNeeded() {
+        if currentQLPreviewURL != nil {
+            currentQLPreviewURL = nil
+            qlPreviewView?.previewItem = nil
+        }
+        qlPreviewView?.isHidden = true
+    }
+
     private func showSingleFolder(_ item: FileItem) {
         iconView.image = FileSystemService.shared.icon(for: item.url)
         titleLabel.stringValue = item.name
         subtitleLabel.stringValue = "文件夹"
         expandButton.isHidden = true
 
-        qlPreviewView?.previewItem = nil
-        qlPreviewView?.isHidden = true
+        clearQLPreviewIfNeeded()
         summaryScrollView.isHidden = false
         clearSummaryStack()
 
@@ -308,8 +362,7 @@ final class PreviewPaneView: NSView {
         subtitleLabel.stringValue = "\(folderCount) 个文件夹，\(fileCount) 个文件"
         expandButton.isHidden = false
 
-        qlPreviewView?.previewItem = nil
-        qlPreviewView?.isHidden = true
+        clearQLPreviewIfNeeded()
         summaryScrollView.isHidden = false
         clearSummaryStack()
 
@@ -331,8 +384,7 @@ final class PreviewPaneView: NSView {
         subtitleLabel.stringValue = "当前目录 · \(count) 个项目"
         expandButton.isHidden = true
 
-        qlPreviewView?.previewItem = nil
-        qlPreviewView?.isHidden = true
+        clearQLPreviewIfNeeded()
         summaryScrollView.isHidden = false
         clearSummaryStack()
 

@@ -4,27 +4,112 @@ private extension NSPasteboard.PasteboardType {
     static let quickAccessIndex = NSPasteboard.PasteboardType("com.macfilewindows.quickaccess.index")
 }
 
+enum SidebarTreeScrollPolicy {
+    static func normalizedPath(for url: URL) -> String {
+        DirectoryWatcher.normalizePath(url.standardizedFileURL.path)
+    }
+
+    /// 仅当活动目录真正变化时才在目录树中重新定位，避免同一目录刷新时打断用户滚动位置。
+    static func shouldReveal(targetURL: URL, lastRevealedURL: URL?) -> Bool {
+        guard let lastRevealedURL else { return true }
+        return normalizedPath(for: targetURL) != normalizedPath(for: lastRevealedURL)
+    }
+
+    /// 仅当目标行并非由目录树自身点选触发、且尚未完整处于可视区域内时才滚动到可见。
+    static func shouldScrollRowToVisible(
+        rowRect: NSRect,
+        visibleRect: NSRect,
+        triggeredByTreeSelection: Bool
+    ) -> Bool {
+        guard !triggeredByTreeSelection else { return false }
+        guard !rowRect.isEmpty else { return false }
+        guard !visibleRect.isEmpty else { return true }
+        return !visibleRect.contains(rowRect)
+    }
+}
+
+enum SidebarSplitLayoutPolicy {
+    static let defaultQuickSectionHeight: CGFloat = 228
+    static let minQuickSectionHeight: CGFloat = 96
+    static let minTreeSectionHeight: CGFloat = 140
+    static let dividerThickness: CGFloat = 7
+    static let quickHeightUserDefaultsKey = "MacFileWindows.sidebarQuickAccessHeight"
+
+    /// 根据容器总高度与分隔条厚度，计算快速访问区域允许的 [min, max] 高度区间。
+    static func heightBounds(totalHeight: CGFloat, dividerThickness: CGFloat = Self.dividerThickness) -> ClosedRange<CGFloat> {
+        let available = max(0, totalHeight - dividerThickness)
+        if available <= minQuickSectionHeight + minTreeSectionHeight {
+            let half = available / 2
+            let lower = min(minQuickSectionHeight, half)
+            let upper = max(lower, available - lower)
+            return lower...upper
+        }
+        return minQuickSectionHeight...(available - minTreeSectionHeight)
+    }
+
+    /// 将期望高度夹紧在当前总高度允许的合理范围内。
+    static func clampedQuickSectionHeight(
+        desired: CGFloat,
+        totalHeight: CGFloat,
+        dividerThickness: CGFloat = Self.dividerThickness
+    ) -> CGFloat {
+        let bounds = heightBounds(totalHeight: totalHeight, dividerThickness: dividerThickness)
+        return min(max(desired, bounds.lowerBound), bounds.upperBound)
+    }
+
+    /// 读取持久化的快速访问区域高度（首次未设置或非法值时回退默认高度）。
+    static func loadSavedHeight(defaults: UserDefaults = .standard) -> CGFloat {
+        let raw = defaults.double(forKey: quickHeightUserDefaultsKey)
+        guard raw > 0 else { return defaultQuickSectionHeight }
+        return max(minQuickSectionHeight, CGFloat(raw))
+    }
+
+    /// 持久化用户拖拽后的快速访问区域高度。
+    static func saveHeight(_ height: CGFloat, defaults: UserDefaults = .standard) {
+        guard height >= minQuickSectionHeight else { return }
+        defaults.set(Double(height), forKey: quickHeightUserDefaultsKey)
+    }
+}
+
 @MainActor
-final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate {
+final class SidebarView: NSView, NSSplitViewDelegate, NSTableViewDataSource, NSTableViewDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate {
     var onSelectURL: ((URL) -> Void)?
     var onOpenInNewTab: ((URL) -> Void)?
     var onPinCurrentDirectory: (() -> Void)?
+
+    private let splitView = SidebarSplitView()
+    private let quickSectionContainer = NSView()
+    private let treeSectionContainer = NSView()
 
     private let quickHeaderView = NSView()
     private let pinCurrentButton = NSButton()
     private let quickScrollView = NSScrollView()
     private let quickTableView = NSTableView()
 
-    private let dividerView = NSView()
     private let treeHeaderLabel = NSTextField(labelWithString: "目录树")
     private let treeScrollView = NSScrollView()
     private let outlineView = NSOutlineView()
 
+    private let userDefaults: UserDefaults
+    private var savedQuickSectionHeight: CGFloat
+    private var hasAppliedInitialSplitPosition = false
+    private var isApplyingSplitPosition = false
+
     private var currentURL: URL = FileManager.default.homeDirectoryForCurrentUser
+    private var lastRevealedURL: URL?
+    private var userSelectedTreeURL: URL?
+    private var isSyncingSelection = false
     private var rootNodes: [DirectoryTreeNode] = []
     private var quickAccessObserver: NSObjectProtocol?
+    private(set) var treeScrollCallCount: Int = 0
 
-    override init(frame frameRect: NSRect) {
+    override convenience init(frame frameRect: NSRect) {
+        self.init(frame: frameRect, userDefaults: .standard)
+    }
+
+    init(frame frameRect: NSRect = .zero, userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        self.savedQuickSectionHeight = SidebarSplitLayoutPolicy.loadSavedHeight(defaults: userDefaults)
         super.init(frame: frameRect)
         setupUI()
         rebuildTreeRoots()
@@ -97,10 +182,14 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSO
         quickScrollView.borderType = .noBorder
         quickScrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        // 分割线
-        dividerView.wantsLayer = true
-        dividerView.layer?.backgroundColor = Theme.border.cgColor
-        dividerView.translatesAutoresizingMaskIntoConstraints = false
+        // 上下可拖拽分隔容器（快速访问 / 目录树）
+        splitView.isVertical = false
+        splitView.dividerStyle = .thin
+        splitView.delegate = self
+        splitView.translatesAutoresizingMaskIntoConstraints = false
+
+        quickSectionContainer.translatesAutoresizingMaskIntoConstraints = false
+        treeSectionContainer.translatesAutoresizingMaskIntoConstraints = false
 
         // 下方目录树标题 + NSOutlineView
         treeHeaderLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
@@ -128,16 +217,28 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSO
         treeScrollView.borderType = .noBorder
         treeScrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(quickHeaderView)
-        addSubview(quickScrollView)
-        addSubview(dividerView)
-        addSubview(treeHeaderLabel)
-        addSubview(treeScrollView)
+        quickSectionContainer.addSubview(quickHeaderView)
+        quickSectionContainer.addSubview(quickScrollView)
+
+        treeSectionContainer.addSubview(treeHeaderLabel)
+        treeSectionContainer.addSubview(treeScrollView)
+
+        splitView.addArrangedSubview(quickSectionContainer)
+        splitView.addArrangedSubview(treeSectionContainer)
+        splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
+        splitView.setHoldingPriority(.defaultLow, forSubviewAt: 1)
+
+        addSubview(splitView)
 
         NSLayoutConstraint.activate([
-            quickHeaderView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            quickHeaderView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            quickHeaderView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            splitView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            splitView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            splitView.topAnchor.constraint(equalTo: topAnchor),
+            splitView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            quickHeaderView.leadingAnchor.constraint(equalTo: quickSectionContainer.leadingAnchor, constant: 10),
+            quickHeaderView.trailingAnchor.constraint(equalTo: quickSectionContainer.trailingAnchor, constant: -8),
+            quickHeaderView.topAnchor.constraint(equalTo: quickSectionContainer.topAnchor, constant: 8),
             quickHeaderView.heightAnchor.constraint(equalToConstant: 20),
 
             quickTitle.leadingAnchor.constraint(equalTo: quickHeaderView.leadingAnchor),
@@ -146,30 +247,109 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSO
             pinCurrentButton.trailingAnchor.constraint(equalTo: quickHeaderView.trailingAnchor),
             pinCurrentButton.centerYAnchor.constraint(equalTo: quickHeaderView.centerYAnchor),
 
-            quickScrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            quickScrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            quickScrollView.leadingAnchor.constraint(equalTo: quickSectionContainer.leadingAnchor),
+            quickScrollView.trailingAnchor.constraint(equalTo: quickSectionContainer.trailingAnchor),
             quickScrollView.topAnchor.constraint(equalTo: quickHeaderView.bottomAnchor, constant: 4),
-            quickScrollView.heightAnchor.constraint(equalToConstant: 196),
+            quickScrollView.bottomAnchor.constraint(equalTo: quickSectionContainer.bottomAnchor, constant: -2),
 
-            dividerView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            dividerView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            dividerView.topAnchor.constraint(equalTo: quickScrollView.bottomAnchor, constant: 4),
-            dividerView.heightAnchor.constraint(equalToConstant: 1),
+            treeHeaderLabel.leadingAnchor.constraint(equalTo: treeSectionContainer.leadingAnchor, constant: 10),
+            treeHeaderLabel.topAnchor.constraint(equalTo: treeSectionContainer.topAnchor, constant: 6),
 
-            treeHeaderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            treeHeaderLabel.topAnchor.constraint(equalTo: dividerView.bottomAnchor, constant: 8),
-
-            treeScrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            treeScrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            treeScrollView.leadingAnchor.constraint(equalTo: treeSectionContainer.leadingAnchor),
+            treeScrollView.trailingAnchor.constraint(equalTo: treeSectionContainer.trailingAnchor),
             treeScrollView.topAnchor.constraint(equalTo: treeHeaderLabel.bottomAnchor, constant: 4),
-            treeScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6)
+            treeScrollView.bottomAnchor.constraint(equalTo: treeSectionContainer.bottomAnchor, constant: -6)
         ])
+    }
+
+    override func layout() {
+        super.layout()
+        if !hasAppliedInitialSplitPosition && splitView.bounds.height > 100 {
+            hasAppliedInitialSplitPosition = true
+            applyQuickSectionHeight(savedQuickSectionHeight)
+        }
     }
 
     override func updateLayer() {
         super.updateLayer()
         layer?.backgroundColor = Theme.sidebarBackground.cgColor
-        dividerView.layer?.backgroundColor = Theme.border.cgColor
+        splitView.needsDisplay = true
+    }
+
+    func applyQuickSectionHeight(_ desiredHeight: CGFloat) {
+        let clamped = SidebarSplitLayoutPolicy.clampedQuickSectionHeight(
+            desired: desiredHeight,
+            totalHeight: splitView.bounds.height,
+            dividerThickness: splitView.dividerThickness
+        )
+        isApplyingSplitPosition = true
+        splitView.setPosition(clamped, ofDividerAt: 0)
+        isApplyingSplitPosition = false
+    }
+
+    /// 用于测试：读取当前快速访问区域高度
+    var currentQuickSectionHeight: CGFloat {
+        quickSectionContainer.frame.height
+    }
+
+    // MARK: - NSSplitViewDelegate（快速访问与目录树上下分隔条）
+
+    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
+        false
+    }
+
+    func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
+        if view === treeSectionContainer {
+            return true
+        }
+        // 窗口缩小时优先压缩目录树；若剩余空间不足再协同缩放快速访问区域，避免被压扁
+        let minNeeded = quickSectionContainer.frame.height
+            + SidebarSplitLayoutPolicy.minTreeSectionHeight
+            + splitView.dividerThickness
+        return splitView.bounds.height < minNeeded
+    }
+
+    func splitView(
+        _ splitView: NSSplitView,
+        constrainMinCoordinate proposedMinimumPosition: CGFloat,
+        ofSubviewAt dividerIndex: Int
+    ) -> CGFloat {
+        guard dividerIndex == 0 else { return proposedMinimumPosition }
+        let bounds = SidebarSplitLayoutPolicy.heightBounds(
+            totalHeight: splitView.bounds.height,
+            dividerThickness: splitView.dividerThickness
+        )
+        return max(proposedMinimumPosition, bounds.lowerBound)
+    }
+
+    func splitView(
+        _ splitView: NSSplitView,
+        constrainMaxCoordinate proposedMaximumPosition: CGFloat,
+        ofSubviewAt dividerIndex: Int
+    ) -> CGFloat {
+        guard dividerIndex == 0 else { return proposedMaximumPosition }
+        let bounds = SidebarSplitLayoutPolicy.heightBounds(
+            totalHeight: splitView.bounds.height,
+            dividerThickness: splitView.dividerThickness
+        )
+        return min(proposedMaximumPosition, bounds.upperBound)
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        guard hasAppliedInitialSplitPosition, !isApplyingSplitPosition else { return }
+        let minRequiredTotal = SidebarSplitLayoutPolicy.minQuickSectionHeight
+            + SidebarSplitLayoutPolicy.minTreeSectionHeight
+            + splitView.dividerThickness
+        guard splitView.bounds.height >= minRequiredTotal else { return }
+
+        let currentHeight = quickSectionContainer.frame.height
+        let clamped = SidebarSplitLayoutPolicy.clampedQuickSectionHeight(
+            desired: currentHeight,
+            totalHeight: splitView.bounds.height,
+            dividerThickness: splitView.dividerThickness
+        )
+        savedQuickSectionHeight = clamped
+        SidebarSplitLayoutPolicy.saveHeight(clamped, defaults: userDefaults)
     }
 
     func reloadQuickAccess() {
@@ -178,12 +358,42 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSO
     }
 
     func updateActiveURL(_ url: URL) {
-        currentURL = url.standardizedFileURL
+        let normalized = url.standardizedFileURL
+        currentURL = normalized
         syncQuickSelection()
-        revealInDirectoryTree(currentURL)
+
+        let triggeredByTree = userSelectedTreeURL.map {
+            SidebarTreeScrollPolicy.normalizedPath(for: $0) == SidebarTreeScrollPolicy.normalizedPath(for: normalized)
+        } ?? false
+        userSelectedTreeURL = nil
+
+        guard SidebarTreeScrollPolicy.shouldReveal(
+            targetURL: normalized,
+            lastRevealedURL: lastRevealedURL
+        ) else {
+            return
+        }
+
+        lastRevealedURL = normalized
+        if !triggeredByTree {
+            revealInDirectoryTree(normalized)
+        }
+    }
+
+    /// 用于测试：读取目录树当前可视区域纵向滚动偏移
+    var treeScrollOffsetY: CGFloat {
+        treeScrollView.contentView.bounds.origin.y
+    }
+
+    /// 用于测试：模拟用户将目录树滚动到指定纵向偏移
+    func scrollTreeToOffsetY(_ y: CGFloat) {
+        treeScrollView.contentView.scroll(to: NSPoint(x: 0, y: y))
+        treeScrollView.reflectScrolledClipView(treeScrollView.contentView)
     }
 
     private func syncQuickSelection() {
+        isSyncingSelection = true
+        defer { isSyncingSelection = false }
         let items = QuickAccessStore.shared.items
         if let idx = items.firstIndex(where: { $0.url == currentURL }) {
             quickTableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
@@ -225,7 +435,9 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSO
         }
 
         var currentNode = root
-        outlineView.expandItem(currentNode)
+        if !outlineView.isItemExpanded(currentNode) {
+            outlineView.expandItem(currentNode)
+        }
 
         if targetPath != currentNode.url.path {
             let relative = targetPath.dropFirst(currentNode.url.path == "/" ? 1 : currentNode.url.path.count + 1)
@@ -233,15 +445,29 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSO
             for part in parts {
                 let children = currentNode.loadChildrenIfNeeded()
                 guard let next = children.first(where: { $0.url.lastPathComponent == part }) else { break }
-                outlineView.expandItem(currentNode)
+                if !outlineView.isItemExpanded(currentNode) {
+                    outlineView.expandItem(currentNode)
+                }
                 currentNode = next
             }
         }
 
         let row = outlineView.row(forItem: currentNode)
         if row >= 0 {
+            isSyncingSelection = true
             outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            outlineView.scrollRowToVisible(row)
+            isSyncingSelection = false
+
+            let rowRect = outlineView.rect(ofRow: row)
+            let visibleRect = treeScrollView.documentVisibleRect
+            if SidebarTreeScrollPolicy.shouldScrollRowToVisible(
+                rowRect: rowRect,
+                visibleRect: visibleRect,
+                triggeredByTreeSelection: false
+            ) {
+                treeScrollCallCount += 1
+                outlineView.scrollRowToVisible(row)
+            }
         }
     }
 
@@ -311,6 +537,7 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSO
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isSyncingSelection else { return }
         guard let tv = notification.object as? NSTableView, tv === quickTableView else { return }
         let row = quickTableView.selectedRow
         let items = QuickAccessStore.shared.items
@@ -429,11 +656,45 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSO
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
+        guard !isSyncingSelection else { return }
         let row = outlineView.selectedRow
         guard row >= 0, let node = outlineView.item(atRow: row) as? DirectoryTreeNode else { return }
         if node.url != currentURL {
+            userSelectedTreeURL = node.url.standardizedFileURL
             onSelectURL?(node.url)
         }
+    }
+}
+
+@MainActor
+private final class SidebarSplitView: NSSplitView {
+    override var dividerThickness: CGFloat {
+        SidebarSplitLayoutPolicy.dividerThickness
+    }
+
+    override func drawDivider(in rect: NSRect) {
+        // 柔和全宽分隔线 + 居中微弱拖拽指示条，适配明暗主题
+        Theme.border.setFill()
+        let horizontalInset: CGFloat = 10
+        let lineWidth = max(0, rect.width - horizontalInset * 2)
+        let lineRect = NSRect(
+            x: rect.minX + horizontalInset,
+            y: rect.midY - 0.5,
+            width: lineWidth,
+            height: 1
+        )
+        lineRect.fill()
+
+        let handleWidth: CGFloat = min(28, lineWidth)
+        let handleHeight: CGFloat = 3
+        let handleRect = NSRect(
+            x: rect.midX - handleWidth / 2,
+            y: rect.midY - handleHeight / 2,
+            width: handleWidth,
+            height: handleHeight
+        )
+        Theme.mutedText.withAlphaComponent(0.28).setFill()
+        NSBezierPath(roundedRect: handleRect, xRadius: 1.5, yRadius: 1.5).fill()
     }
 }
 

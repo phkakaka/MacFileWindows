@@ -1,5 +1,22 @@
 import AppKit
 
+enum TabMiddleClickPolicy {
+    static let middleMouseButtonNumber = 2
+
+    static func isMiddleClick(buttonNumber: Int) -> Bool {
+        buttonNumber == middleMouseButtonNumber
+    }
+
+    static func shouldCloseOnMiddleMouseUp(
+        buttonNumber: Int,
+        wasPressedInside: Bool,
+        isUpInsideBounds: Bool,
+        canClose: Bool
+    ) -> Bool {
+        canClose && isMiddleClick(buttonNumber: buttonNumber) && wasPressedInside && isUpInsideBounds
+    }
+}
+
 @MainActor
 final class TabBarView: NSView {
     var onSelectTab: ((UUID) -> Void)?
@@ -99,8 +116,10 @@ final class TabBarView: NSView {
 @MainActor
 private final class TabChipView: NSView {
     private let isActive: Bool
+    private let canClose: Bool
     private let onSelect: () -> Void
     private let onClose: () -> Void
+    private var isMiddleMousePressed = false
 
     init(
         title: String,
@@ -110,6 +129,7 @@ private final class TabChipView: NSView {
         onClose: @escaping () -> Void
     ) {
         self.isActive = isActive
+        self.canClose = canClose
         self.onSelect = onSelect
         self.onClose = onClose
         super.init(frame: .zero)
@@ -199,6 +219,33 @@ private final class TabChipView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onSelect()
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard TabMiddleClickPolicy.isMiddleClick(buttonNumber: event.buttonNumber) else {
+            super.otherMouseDown(with: event)
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        isMiddleMousePressed = canClose && bounds.contains(point)
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard TabMiddleClickPolicy.isMiddleClick(buttonNumber: event.buttonNumber) else {
+            super.otherMouseUp(with: event)
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        let wasPressed = isMiddleMousePressed
+        isMiddleMousePressed = false
+        if TabMiddleClickPolicy.shouldCloseOnMiddleMouseUp(
+            buttonNumber: event.buttonNumber,
+            wasPressedInside: wasPressed,
+            isUpInsideBounds: bounds.contains(point),
+            canClose: canClose
+        ) {
+            onClose()
+        }
     }
 
     @objc private func handleClose() {
