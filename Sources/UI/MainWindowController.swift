@@ -1,5 +1,6 @@
 import AppKit
 import Quartz
+import UniformTypeIdentifiers
 
 @MainActor
 final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
@@ -332,6 +333,15 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
 
         sidebar.onSelectURL = { [weak self] url in self?.navigate(to: url) }
         sidebar.onOpenInNewTab = { [weak self] url in self?.openNewTab(at: url) }
+        sidebar.onOpenInOtherPane = { [weak self] url in self?.openInOtherPane(url: url) }
+        sidebar.onShowInfo = { [weak self] url in self?.showItemInfo(for: [url]) }
+        sidebar.onRevealInFinder = { url in FileSystemService.shared.revealInFinder([url]) }
+        sidebar.onOpenTerminal = { url in TerminalLauncher.openTerminal(at: url) }
+        sidebar.onCopyPath = { [weak self] url in self?.copyPaths([url]) }
+        sidebar.onCompress = { [weak self] url in
+            self?.performCompress(sources: [url], in: url.deletingLastPathComponent())
+        }
+        sidebar.onTogglePin = { [weak self] url in self?.togglePin(url: url) }
         sidebar.onPinCurrentDirectory = { [weak self] in
             guard let self else { return }
             self.togglePin(url: self.activeTab.activePane.currentURL)
@@ -389,8 +399,23 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
                 FileSystemService.shared.openFile(item.url)
             }
         }
+        vc.actions.onOpenItems = { [weak self] items in
+            guard let self else { return }
+            self.setActivePaneSide(side)
+            self.openMultipleItems(items)
+        }
+        vc.actions.onOpenWithApp = { urls, appURL in
+            FileSystemService.shared.openFiles(urls, withApplicationAt: appURL)
+        }
+        vc.actions.onOpenWithOtherApp = { [weak self] urls in
+            self?.chooseApplicationAndOpen(urls)
+        }
         vc.actions.onOpenInNewTab = { [weak self] url in
             self?.openNewTab(at: url)
+        }
+        vc.actions.onOpenInOtherPane = { [weak self] url in
+            self?.setActivePaneSide(side)
+            self?.openInOtherPane(url: url)
         }
         vc.actions.onSelectionChanged = { [weak self] selected in
             guard let self else { return }
@@ -412,6 +437,15 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         vc.actions.onQuickLook = { [weak self] items in
             self?.setActivePaneSide(side)
             self?.toggleQuickLook(for: items)
+        }
+        vc.actions.onShowInfo = { [weak self] urls in
+            self?.showItemInfo(for: urls)
+        }
+        vc.actions.onRevealInFinder = { urls in
+            FileSystemService.shared.revealInFinder(urls)
+        }
+        vc.actions.onOpenFolderInFinder = { dirURL in
+            FileSystemService.shared.openFolderInFinder(dirURL)
         }
         vc.actions.onRenameCommit = { [weak self] item, newName in
             self?.setActivePaneSide(side)
@@ -437,9 +471,29 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
             self?.setActivePaneSide(side)
             self?.pasteIntoActivePane()
         }
+        vc.actions.onPasteIntoFolder = { [weak self] folderURL in
+            self?.setActivePaneSide(side)
+            self?.pasteIntoDirectory(folderURL)
+        }
+        vc.actions.onDuplicate = { [weak self] items in
+            self?.setActivePaneSide(side)
+            self?.performDuplicate(items: items)
+        }
+        vc.actions.onCompress = { [weak self] urls, destDir in
+            self?.setActivePaneSide(side)
+            self?.performCompress(sources: urls, in: destDir)
+        }
+        vc.actions.onExtract = { [weak self] urls, destDir in
+            self?.setActivePaneSide(side)
+            self?.performExtract(archives: urls, in: destDir)
+        }
         vc.actions.onTrash = { [weak self] items in
             self?.setActivePaneSide(side)
             self?.performTrash(items: items)
+        }
+        vc.actions.onDeleteImmediately = { [weak self] items in
+            self?.setActivePaneSide(side)
+            self?.performDeleteImmediately(items: items)
         }
         vc.actions.onNewFolder = { [weak self] in
             self?.setActivePaneSide(side)
@@ -457,13 +511,23 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
             self?.togglePin(url: url)
         }
         vc.actions.onCopyPath = { [weak self] urls in
-            let text = urls.map(\.path).joined(separator: "\n")
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            self?.showToast("已复制路径")
+            self?.copyPaths(urls)
+        }
+        vc.actions.onCopyName = { [weak self] items in
+            self?.copyNames(of: items)
         }
         vc.actions.onOpenTerminal = { url in
             TerminalLauncher.openTerminal(at: url)
+        }
+        vc.actions.onToggleHiddenFiles = { [weak self] in
+            self?.toggleHiddenFiles()
+        }
+        vc.actions.onRefresh = { [weak self] in
+            self?.reloadAllVisiblePanes()
+            self?.showToast("已刷新")
+        }
+        vc.actions.isShowingHiddenFiles = { [weak self] in
+            self?.showHiddenFiles ?? false
         }
         vc.actions.onDropFiles = { [weak self] sources, destDir, isMove in
             self?.setActivePaneSide(side)
@@ -553,12 +617,12 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         navigate(to: parent, revealURL: current, flashReveal: false)
     }
 
-    func reloadAllVisiblePanes() {
+    func reloadAllVisiblePanes(flashReveal: Bool = false) {
         secondaryListVC.view.isHidden = !activeTab.isDualPane
         toolbar.updateDualPaneState(activeTab.isDualPane)
-        reloadPane(side: .primary)
+        reloadPane(side: .primary, flashReveal: flashReveal)
         if activeTab.isDualPane {
-            reloadPane(side: .secondary)
+            reloadPane(side: .secondary, flashReveal: flashReveal)
         } else {
             secondaryWatcher.stop()
         }
@@ -876,13 +940,16 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
     }
 
     func pasteIntoActivePane() {
+        pasteIntoDirectory(activeTab.activePane.currentURL)
+    }
+
+    func pasteIntoDirectory(_ destinationDirectory: URL) {
         let payload = ClipboardManager.shared.currentPastePayload()
         guard !payload.urls.isEmpty else {
             showToast("剪贴板中没有可粘贴的文件")
             return
         }
-        let dest = activeTab.activePane.currentURL
-        executeTransfer(sources: payload.urls, to: dest, isMove: payload.isCut)
+        executeTransfer(sources: payload.urls, to: destinationDirectory, isMove: payload.isCut)
     }
 
     private func executeTransfer(sources: [URL], to destinationDirectory: URL, isMove: Bool) {
@@ -897,6 +964,7 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
             defer {
                 Task { @MainActor in
                     self.progressBanner.isHidden = true
+                    self.transferTask = nil
                 }
             }
             do {
@@ -1006,6 +1074,268 @@ final class MainWindowController: NSWindowController, NSSplitViewDelegate, QLPre
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+
+    private func performDeleteImmediately(items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        if items.count == 1 {
+            alert.messageText = "确定要立即永久删除“\(items[0].name)”吗？"
+        } else {
+            alert.messageText = "确定要立即永久删除这 \(items.count) 个项目吗？"
+        }
+        alert.informativeText = "此操作无法撤销，项目将不会移到废纸篓。"
+        alert.addButton(withTitle: "取消")
+        let deleteButton = alert.addButton(withTitle: "立即删除")
+        deleteButton.hasDestructiveAction = true
+
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+
+        do {
+            try FileSystemService.shared.deleteItemsImmediately(items.map(\.url))
+            reloadAllVisiblePanes()
+            showToast("已永久删除 \(items.count) 项")
+        } catch {
+            presentErrorAlert(title: "立即删除失败", message: error.localizedDescription)
+            reloadAllVisiblePanes()
+        }
+    }
+
+    private func performDuplicate(items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        let urls = items.map(\.url)
+        if transferTask != nil {
+            showToast("当前有文件任务正在进行，请稍候")
+            return
+        }
+
+        progressBanner.isHidden = false
+        progressLabel.stringValue = items.count == 1
+            ? "正在制作副本：\(items[0].name)…"
+            : "正在制作 \(items.count) 个项目的副本…"
+
+        transferTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                Task { @MainActor in
+                    self.progressBanner.isHidden = true
+                    self.transferTask = nil
+                }
+            }
+            do {
+                let created = try await FileSystemService.shared.duplicateItems(urls)
+                if let first = created.first {
+                    self.scheduleRevealIfParentVisible(first)
+                }
+                self.reloadAllVisiblePanes(flashReveal: true)
+                self.showToast(created.count == 1 ? "已创建副本：\(created[0].lastPathComponent)" : "已创建 \(created.count) 个副本")
+            } catch is CancellationError {
+                self.reloadAllVisiblePanes()
+                self.showToast("已取消制作副本")
+            } catch {
+                self.reloadAllVisiblePanes()
+                self.presentErrorAlert(title: "制作副本失败", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func performCompress(sources: [URL], in destinationDirectory: URL) {
+        guard !sources.isEmpty else { return }
+        guard ArchiveService.canCompress(sources) else {
+            presentErrorAlert(title: "无法压缩所选项目", message: "不支持压缩系统根目录或卷根目录。")
+            return
+        }
+        if transferTask != nil {
+            showToast("当前有文件任务正在进行，请稍候")
+            return
+        }
+
+        progressBanner.isHidden = false
+        progressLabel.stringValue = sources.count == 1
+            ? "正在压缩：\(sources[0].lastPathComponent)…"
+            : "正在压缩 \(sources.count) 个项目…"
+
+        transferTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                Task { @MainActor in
+                    self.progressBanner.isHidden = true
+                    self.transferTask = nil
+                }
+            }
+            do {
+                let archiveURL = try await ArchiveService.shared.compress(
+                    sources: sources,
+                    toDirectory: destinationDirectory
+                )
+                self.scheduleRevealIfParentVisible(archiveURL)
+                self.reloadAllVisiblePanes(flashReveal: true)
+                self.showToast("已压缩：\(archiveURL.lastPathComponent)")
+            } catch is CancellationError {
+                self.reloadAllVisiblePanes()
+                self.showToast("已取消压缩")
+            } catch {
+                self.reloadAllVisiblePanes()
+                self.presentErrorAlert(title: "压缩失败", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func performExtract(archives: [URL], in destinationDirectory: URL) {
+        guard !archives.isEmpty else { return }
+        if transferTask != nil {
+            showToast("当前有文件任务正在进行，请稍候")
+            return
+        }
+
+        progressBanner.isHidden = false
+        progressLabel.stringValue = archives.count == 1
+            ? "正在解压：\(archives[0].lastPathComponent)…"
+            : "正在解压 \(archives.count) 个压缩包…"
+
+        transferTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                Task { @MainActor in
+                    self.progressBanner.isHidden = true
+                    self.transferTask = nil
+                }
+            }
+            var extractedURLs: [URL] = []
+            do {
+                for (index, archiveURL) in archives.enumerated() {
+                    try Task.checkCancellation()
+                    if archives.count > 1 {
+                        self.progressLabel.stringValue = "正在解压 (\(index + 1)/\(archives.count))：\(archiveURL.lastPathComponent)…"
+                    }
+                    let extracted = try await ArchiveService.shared.extract(
+                        archiveURL: archiveURL,
+                        toDirectory: destinationDirectory
+                    )
+                    extractedURLs.append(extracted)
+                }
+                if let first = extractedURLs.first {
+                    self.scheduleRevealIfParentVisible(first)
+                }
+                self.reloadAllVisiblePanes(flashReveal: true)
+                if extractedURLs.count == 1 {
+                    self.showToast("已解压：\(extractedURLs[0].lastPathComponent)")
+                } else {
+                    self.showToast("已解压 \(extractedURLs.count) 个压缩包")
+                }
+            } catch is CancellationError {
+                self.reloadAllVisiblePanes()
+                self.showToast("已取消解压")
+            } catch {
+                self.reloadAllVisiblePanes()
+                self.presentErrorAlert(title: "解压失败", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func scheduleRevealIfParentVisible(_ createdURL: URL) {
+        let parentPath = DirectoryWatcher.normalizePath(createdURL.deletingLastPathComponent().standardizedFileURL.path)
+        let primaryPath = DirectoryWatcher.normalizePath(activeTab.primaryPane.currentURL.standardizedFileURL.path)
+        if primaryPath == parentPath {
+            mutatePane(.primary) { $0.pendingHighlightURL = createdURL }
+        }
+        if activeTab.isDualPane, let secondary = activeTab.secondaryPane {
+            let secondaryPath = DirectoryWatcher.normalizePath(secondary.currentURL.standardizedFileURL.path)
+            if secondaryPath == parentPath {
+                mutatePane(.secondary) { $0.pendingHighlightURL = createdURL }
+            }
+        }
+    }
+
+    private func openMultipleItems(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        if items.count == 1 {
+            let item = items[0]
+            if item.isFolderForSorting {
+                navigate(to: item.url)
+            } else {
+                FileSystemService.shared.openFile(item.url)
+            }
+            return
+        }
+        for item in items {
+            if item.isFolderForSorting {
+                openNewTab(at: item.url)
+            } else {
+                FileSystemService.shared.openFile(item.url)
+            }
+        }
+    }
+
+    private func chooseApplicationAndOpen(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择应用程序"
+        panel.prompt = "打开"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.application]
+        guard panel.runModal() == .OK, let appURL = panel.url else { return }
+        FileSystemService.shared.openFiles(urls, withApplicationAt: appURL)
+    }
+
+    func openInOtherPane(url: URL) {
+        let target = url.standardizedFileURL
+        if !activeTab.isDualPane {
+            activeTab.isDualPane = true
+            activeTab.secondaryPane = PaneState(initialURL: target)
+            activeTab.activeSide = .secondary
+            reloadAllVisiblePanes()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.panesSplitView.setPosition(self.panesSplitView.bounds.width / 2, ofDividerAt: 0)
+            }
+        } else {
+            let targetSide: PaneSide = (activeTab.activeSide == .primary) ? .secondary : .primary
+            mutatePane(targetSide) { pane in
+                if pane.currentURL != target {
+                    pane.selectedURLs = []
+                }
+                pane.history.push(target)
+                pane.pendingHighlightURL = nil
+            }
+            activeTab.activeSide = targetSide
+            reloadPane(side: targetSide)
+        }
+    }
+
+    private func showItemInfo(for urls: [URL]) {
+        ItemInfoPanelController.present(for: urls) { [weak self] _ in
+            self?.showToast("已复制路径")
+        }
+    }
+
+    private func copyPaths(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let text = urls.map(\.path).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast(urls.count > 1 ? "已复制 \(urls.count) 项路径" : "已复制路径")
+    }
+
+    private func copyNames(of items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        let text = items.map(\.name).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast(items.count > 1 ? "已复制 \(items.count) 个文件名" : "已复制文件名：\(items[0].name)")
+    }
+
+    private func presentErrorAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        alert.runModal()
     }
 
     func performUndo() {

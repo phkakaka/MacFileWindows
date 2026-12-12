@@ -62,4 +62,27 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertEqual(moveResult.destinationURLs[0].lastPathComponent, "report 副本.txt")
         XCTAssertFalse(FileManager.default.fileExists(atPath: src.path))
     }
+
+    func testDuplicateItemsCreatesUniqueCopiesForFilesAndDirectories() async throws {
+        let service = FileSystemService()
+        let file = try service.createNewFile(in: tempDir, baseName: "memo", fileExtension: "md", initialContent: "# hi")
+        let folder = try service.createNewFolder(in: tempDir, baseName: "资料包")
+        _ = try service.createNewFile(in: folder, baseName: "inner", fileExtension: "txt", initialContent: "12345")
+
+        let firstDup = try await service.duplicateItems([file, folder])
+        XCTAssertEqual(firstDup.map(\.lastPathComponent), ["memo 副本.md", "资料包 副本"])
+
+        let secondDup = try await service.duplicateItems([file, folder])
+        XCTAssertEqual(secondDup.map(\.lastPathComponent), ["memo 副本 2.md", "资料包 副本 2"])
+
+        // 目录大小计算
+        let summary = await service.calculateSize(at: folder)
+        XCTAssertEqual(summary.bytes, 5)
+        XCTAssertEqual(summary.itemCount, 1)
+
+        // 立即删除（永久删除）
+        try service.deleteItemsImmediately(secondDup)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondDup[0].path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondDup[1].path))
+    }
 }

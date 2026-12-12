@@ -3,23 +3,39 @@ import AppKit
 struct FileListActions {
     var onBecomeActive: (() -> Void)?
     var onOpenItem: ((FileItem) -> Void)?
+    var onOpenItems: (([FileItem]) -> Void)?
+    var onOpenWithApp: (([URL], URL) -> Void)?
+    var onOpenWithOtherApp: (([URL]) -> Void)?
     var onOpenInNewTab: ((URL) -> Void)?
+    var onOpenInOtherPane: ((URL) -> Void)?
     var onSelectionChanged: (([FileItem]) -> Void)?
     var onSortChanged: ((FileSortDescriptor) -> Void)?
     var onGoUp: (() -> Void)?
     var onQuickLook: (([FileItem]) -> Void)?
+    var onShowInfo: (([URL]) -> Void)?
+    var onRevealInFinder: (([URL]) -> Void)?
+    var onOpenFolderInFinder: ((URL) -> Void)?
     var onRenameCommit: ((FileItem, String) -> Void)?
     var onRenameCancel: (() -> Void)?
     var onCut: (([FileItem]) -> Void)?
     var onCopy: (([FileItem]) -> Void)?
     var onPaste: (() -> Void)?
+    var onPasteIntoFolder: ((URL) -> Void)?
+    var onDuplicate: (([FileItem]) -> Void)?
+    var onCompress: (([URL], URL) -> Void)?
+    var onExtract: (([URL], URL) -> Void)?
     var onTrash: (([FileItem]) -> Void)?
+    var onDeleteImmediately: (([FileItem]) -> Void)?
     var onNewFolder: (() -> Void)?
     var onNewTextFile: (() -> Void)?
     var onNewMarkdownFile: (() -> Void)?
     var onTogglePin: ((URL) -> Void)?
     var onCopyPath: (([URL]) -> Void)?
+    var onCopyName: (([FileItem]) -> Void)?
     var onOpenTerminal: ((URL) -> Void)?
+    var onToggleHiddenFiles: (() -> Void)?
+    var onRefresh: (() -> Void)?
+    var isShowingHiddenFiles: (() -> Bool)?
     var onDropFiles: (([URL], URL, Bool) -> Void)? // (sources, destinationDir, isMove)
 }
 
@@ -42,6 +58,7 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
     private var isUpdatingContent: Bool = false
     private(set) var isInlineRenaming: Bool = false
     private var clipboardObserver: NSObjectProtocol?
+    private var lastContextMenuRow: Int = -1
 
     private static let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -398,10 +415,10 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
     // MARK: - Context Menu (NSMenuDelegate)
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
         actions.onBecomeActive?()
 
         let clickedRow = tableView.clickedRow
+        lastContextMenuRow = clickedRow
         let targetItems: [FileItem]
         if clickedRow >= 0 && clickedRow < items.count {
             if !tableView.selectedRowIndexes.contains(clickedRow) {
@@ -412,85 +429,182 @@ final class FileListViewController: NSViewController, NSTableViewDataSource, NST
             targetItems = []
         }
 
+        let hasPasteboardFiles = !ClipboardManager.shared.currentPastePayload().urls.isEmpty
+
         if targetItems.isEmpty {
-            // 空白处右键菜单
-            addMenuItem(menu, "新建文件夹", action: #selector(ctxNewFolder))
-            addMenuItem(menu, "新建文本文档 (.txt)", action: #selector(ctxNewText))
-            addMenuItem(menu, "新建 Markdown (.md)", action: #selector(ctxNewMarkdown))
-            menu.addItem(.separator())
-
-            let pasteItem = addMenuItem(menu, "粘贴", action: #selector(ctxPaste))
-            pasteItem.isEnabled = !ClipboardManager.shared.currentPastePayload().urls.isEmpty
-
-            menu.addItem(.separator())
-            let isPinned = QuickAccessStore.shared.isPinned(currentDirectoryURL)
-            addMenuItem(menu, isPinned ? "从快速访问取消固定当前目录" : "将当前目录固定到快速访问", action: #selector(ctxTogglePinCurrent))
-            addMenuItem(menu, "复制当前目录路径", action: #selector(ctxCopyCurrentPath))
-            addMenuItem(menu, "在此处打开终端", action: #selector(ctxOpenTerminalCurrent))
+            let context = FileListEmptyMenuContext(
+                currentDirectory: currentDirectoryURL,
+                hasPasteboardFiles: hasPasteboardFiles,
+                isPinned: QuickAccessStore.shared.isPinned(currentDirectoryURL),
+                sortDescriptor: sortDescriptor,
+                showHiddenFiles: actions.isShowingHiddenFiles?() ?? false
+            )
+            let nodes = ContextMenuPlanner.buildEmptyAreaMenu(context: context)
+            ContextMenuRenderer.populate(menu: menu, with: nodes) { [weak self] action in
+                self?.handleEmptyAreaMenuAction(action)
+            }
         } else {
-            // 文件/文件夹右键菜单
             let primary = targetItems[0]
-            addMenuItem(menu, "打开", action: #selector(ctxOpenSelected))
-            if primary.isFolderForSorting {
-                addMenuItem(menu, "在新标签页打开", action: #selector(ctxOpenSelectedInNewTab))
-                let isPinned = QuickAccessStore.shared.isPinned(primary.url)
-                addMenuItem(menu, isPinned ? "从快速访问取消固定" : "固定到快速访问", action: #selector(ctxTogglePinSelected))
-            } else {
-                addMenuItem(menu, "快速查看 (Space)", action: #selector(ctxQuickLook))
-            }
+            let isSingleFolder = targetItems.count == 1 && primary.isFolderForSorting
+            let openWithApps: [OpenWithAppInfo] = (targetItems.count == 1 && !primary.isFolderForSorting)
+                ? FileSystemService.shared.openWithApplications(for: primary.url)
+                : []
 
-            menu.addItem(.separator())
-            addMenuItem(menu, "剪切 (⌘X)", action: #selector(ctxCut))
-            addMenuItem(menu, "复制 (⌘C)", action: #selector(ctxCopy))
+            let context = FileListItemsMenuContext(
+                selectedItems: targetItems,
+                currentDirectory: currentDirectoryURL,
+                hasPasteboardFiles: hasPasteboardFiles,
+                isPinned: isSingleFolder ? QuickAccessStore.shared.isPinned(primary.url) : false,
+                openWithApps: openWithApps
+            )
+            let nodes = ContextMenuPlanner.buildItemsMenu(context: context)
+            ContextMenuRenderer.populate(menu: menu, with: nodes) { [weak self] action in
+                self?.handleItemsMenuAction(action, targetItems: targetItems)
+            }
+        }
+    }
+
+    private func handleEmptyAreaMenuAction(_ action: ContextMenuActionID) {
+        switch action {
+        case .newFolder:
+            actions.onNewFolder?()
+        case .newTextFile:
+            actions.onNewTextFile?()
+        case .newMarkdownFile:
+            actions.onNewMarkdownFile?()
+        case .paste:
+            actions.onPaste?()
+        case .sortByColumn(let column):
+            var updated = sortDescriptor
+            updated.column = column
+            if updated != sortDescriptor {
+                sortDescriptor = updated
+                actions.onSortChanged?(updated)
+            }
+        case .sortDirection(let ascending):
+            var updated = sortDescriptor
+            updated.ascending = ascending
+            if updated != sortDescriptor {
+                sortDescriptor = updated
+                actions.onSortChanged?(updated)
+            }
+        case .toggleHiddenFiles:
+            actions.onToggleHiddenFiles?()
+        case .refresh:
+            actions.onRefresh?()
+        case .getInfo:
+            actions.onShowInfo?([currentDirectoryURL])
+        case .openInFinder:
+            actions.onOpenFolderInFinder?(currentDirectoryURL)
+        case .openTerminal:
+            actions.onOpenTerminal?(currentDirectoryURL)
+        case .togglePin:
+            actions.onTogglePin?(currentDirectoryURL)
+        case .copyPath:
+            actions.onCopyPath?([currentDirectoryURL])
+        default:
+            break
+        }
+    }
+
+    private func handleItemsMenuAction(_ action: ContextMenuActionID, targetItems: [FileItem]) {
+        guard !targetItems.isEmpty else { return }
+        let primary = targetItems[0]
+        let urls = targetItems.map(\.url)
+
+        switch action {
+        case .open:
             if targetItems.count == 1 {
-                addMenuItem(menu, "重命名 (F2)", action: #selector(ctxRename))
+                actions.onOpenItem?(primary)
+            } else if let onOpenItems = actions.onOpenItems {
+                onOpenItems(targetItems)
+            } else {
+                actions.onOpenItem?(primary)
             }
-            menu.addItem(.separator())
-            addMenuItem(menu, "复制完整路径", action: #selector(ctxCopySelectedPaths))
-            addMenuItem(menu, "在终端打开位置", action: #selector(ctxOpenTerminalSelected))
-            menu.addItem(.separator())
-            addMenuItem(menu, "移到废纸篓 (⌘⌫)", action: #selector(ctxTrash))
+        case .openWithApp(let appURL):
+            actions.onOpenWithApp?(urls, appURL)
+        case .openWithOther:
+            actions.onOpenWithOtherApp?(urls)
+        case .openInNewTab:
+            if primary.isFolderForSorting {
+                actions.onOpenInNewTab?(primary.url)
+            }
+        case .openInOtherPane:
+            if primary.isFolderForSorting {
+                actions.onOpenInOtherPane?(primary.url)
+            }
+        case .quickLook:
+            actions.onQuickLook?(targetItems)
+        case .getInfo:
+            actions.onShowInfo?(urls)
+        case .revealInFinder:
+            actions.onRevealInFinder?(urls)
+        case .openTerminal:
+            let dir = (targetItems.count == 1 && primary.isFolderForSorting)
+                ? primary.url
+                : primary.url.deletingLastPathComponent()
+            actions.onOpenTerminal?(dir)
+        case .togglePin:
+            if primary.isFolderForSorting {
+                actions.onTogglePin?(primary.url)
+            }
+        case .cut:
+            actions.onCut?(targetItems)
+        case .copy:
+            actions.onCopy?(targetItems)
+        case .pasteIntoFolder:
+            if primary.isFolderForSorting {
+                actions.onPasteIntoFolder?(primary.url)
+            }
+        case .duplicate:
+            actions.onDuplicate?(targetItems)
+        case .compress:
+            let destDir = isSearchResultMode
+                ? primary.url.deletingLastPathComponent()
+                : currentDirectoryURL
+            actions.onCompress?(urls, destDir)
+        case .extract:
+            let destDir = isSearchResultMode
+                ? primary.url.deletingLastPathComponent()
+                : currentDirectoryURL
+            actions.onExtract?(urls, destDir)
+        case .rename:
+            beginRenameSelectedItem()
+        case .copyPath:
+            actions.onCopyPath?(urls)
+        case .copyName:
+            actions.onCopyName?(targetItems)
+        case .share:
+            presentSharePicker(for: urls)
+        case .moveToTrash:
+            actions.onTrash?(targetItems)
+        case .deleteImmediately:
+            actions.onDeleteImmediately?(targetItems)
+        default:
+            break
         }
     }
 
-    @discardableResult
-    private func addMenuItem(_ menu: NSMenu, _ title: String, action: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        menu.addItem(item)
-        return item
-    }
-
-    @objc private func ctxNewFolder() { actions.onNewFolder?() }
-    @objc private func ctxNewText() { actions.onNewTextFile?() }
-    @objc private func ctxNewMarkdown() { actions.onNewMarkdownFile?() }
-    @objc private func ctxPaste() { actions.onPaste?() }
-    @objc private func ctxTogglePinCurrent() { actions.onTogglePin?(currentDirectoryURL) }
-    @objc private func ctxCopyCurrentPath() { actions.onCopyPath?([currentDirectoryURL]) }
-    @objc private func ctxOpenTerminalCurrent() { actions.onOpenTerminal?(currentDirectoryURL) }
-
-    @objc private func ctxOpenSelected() { openPrimarySelectedItem() }
-    @objc private func ctxOpenSelectedInNewTab() {
-        if let first = selectedItems().first, first.isFolderForSorting {
-            actions.onOpenInNewTab?(first.url)
+    private func presentSharePicker(for urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let picker = NSSharingServicePicker(items: urls)
+        let anchorRow = (lastContextMenuRow >= 0 && lastContextMenuRow < items.count)
+            ? lastContextMenuRow
+            : tableView.selectedRow
+        let anchorRect: NSRect
+        if anchorRow >= 0 && anchorRow < items.count {
+            let rowRect = tableView.rect(ofRow: anchorRow)
+            anchorRect = NSRect(
+                x: min(rowRect.minX + 180, max(rowRect.minX + 24, rowRect.midX)),
+                y: rowRect.midY,
+                width: 1,
+                height: 1
+            )
+        } else {
+            anchorRect = NSRect(x: tableView.bounds.midX, y: tableView.bounds.midY, width: 1, height: 1)
         }
+        picker.show(relativeTo: anchorRect, of: tableView, preferredEdge: .maxY)
     }
-    @objc private func ctxTogglePinSelected() {
-        if let first = selectedItems().first, first.isFolderForSorting {
-            actions.onTogglePin?(first.url)
-        }
-    }
-    @objc private func ctxQuickLook() { actions.onQuickLook?(selectedItems()) }
-    @objc private func ctxCut() { actions.onCut?(selectedItems()) }
-    @objc private func ctxCopy() { actions.onCopy?(selectedItems()) }
-    @objc private func ctxRename() { beginRenameSelectedItem() }
-    @objc private func ctxCopySelectedPaths() { actions.onCopyPath?(selectedItems().map(\.url)) }
-    @objc private func ctxOpenTerminalSelected() {
-        guard let first = selectedItems().first else { return }
-        let dir = first.isFolderForSorting ? first.url : first.url.deletingLastPathComponent()
-        actions.onOpenTerminal?(dir)
-    }
-    @objc private func ctxTrash() { actions.onTrash?(selectedItems()) }
 
     // MARK: - NSTableViewDataSource
 

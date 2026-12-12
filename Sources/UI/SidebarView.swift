@@ -72,9 +72,16 @@ enum SidebarSplitLayoutPolicy {
 }
 
 @MainActor
-final class SidebarView: NSView, NSSplitViewDelegate, NSTableViewDataSource, NSTableViewDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate {
+final class SidebarView: NSView, NSSplitViewDelegate, NSTableViewDataSource, NSTableViewDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate, NSMenuDelegate {
     var onSelectURL: ((URL) -> Void)?
     var onOpenInNewTab: ((URL) -> Void)?
+    var onOpenInOtherPane: ((URL) -> Void)?
+    var onShowInfo: ((URL) -> Void)?
+    var onRevealInFinder: ((URL) -> Void)?
+    var onOpenTerminal: ((URL) -> Void)?
+    var onCopyPath: ((URL) -> Void)?
+    var onCompress: ((URL) -> Void)?
+    var onTogglePin: ((URL) -> Void)?
     var onPinCurrentDirectory: (() -> Void)?
 
     private let splitView = SidebarSplitView()
@@ -89,6 +96,9 @@ final class SidebarView: NSView, NSSplitViewDelegate, NSTableViewDataSource, NST
     private let treeHeaderLabel = NSTextField(labelWithString: "目录树")
     private let treeScrollView = NSScrollView()
     private let outlineView = NSOutlineView()
+
+    private let quickContextMenu = NSMenu()
+    private let treeContextMenu = NSMenu()
 
     private let userDefaults: UserDefaults
     private var savedQuickSectionHeight: CGFloat
@@ -169,7 +179,8 @@ final class SidebarView: NSView, NSSplitViewDelegate, NSTableViewDataSource, NST
         quickTableView.delegate = self
         quickTableView.registerForDraggedTypes([.quickAccessIndex, .fileURL])
         quickTableView.setDraggingSourceOperationMask(.move, forLocal: true)
-        quickTableView.menu = buildQuickAccessMenu()
+        quickContextMenu.delegate = self
+        quickTableView.menu = quickContextMenu
 
         let quickCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("quickCol"))
         quickCol.resizingMask = .autoresizingMask
@@ -203,7 +214,8 @@ final class SidebarView: NSView, NSSplitViewDelegate, NSTableViewDataSource, NST
         outlineView.style = .sourceList
         outlineView.dataSource = self
         outlineView.delegate = self
-        outlineView.menu = buildTreeMenu()
+        treeContextMenu.delegate = self
+        outlineView.menu = treeContextMenu
 
         let treeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("treeCol"))
         treeCol.resizingMask = .autoresizingMask
@@ -471,50 +483,83 @@ final class SidebarView: NSView, NSSplitViewDelegate, NSTableViewDataSource, NST
         }
     }
 
-    // MARK: - Menus
+    // MARK: - Menus (NSMenuDelegate)
 
-    private func buildQuickAccessMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.addItem(withTitle: "在新标签页打开", action: #selector(quickMenuOpenInNewTab), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "从快速访问取消固定", action: #selector(quickMenuUnpin), keyEquivalent: "").target = self
-        return menu
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        if menu === quickContextMenu {
+            let row = quickTableView.clickedRow
+            let items = QuickAccessStore.shared.items
+            guard row >= 0 && row < items.count else { return }
+            let pinned = items[row]
+            let context = SidebarMenuContext(
+                url: pinned.url,
+                displayName: pinned.displayName,
+                source: .quickAccess,
+                exists: pinned.exists,
+                isPinned: true
+            )
+            let nodes = ContextMenuPlanner.buildSidebarMenu(context: context)
+            ContextMenuRenderer.populate(menu: menu, with: nodes) { [weak self] action in
+                self?.handleSidebarMenuAction(action, url: pinned.url, pinnedID: pinned.id)
+            }
+        } else if menu === treeContextMenu {
+            let row = outlineView.clickedRow
+            guard row >= 0, let node = outlineView.item(atRow: row) as? DirectoryTreeNode else { return }
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: node.url.path, isDirectory: &isDir) && isDir.boolValue
+            let context = SidebarMenuContext(
+                url: node.url,
+                displayName: node.displayTitle,
+                source: .directoryTree,
+                exists: exists,
+                isPinned: QuickAccessStore.shared.isPinned(node.url)
+            )
+            let nodes = ContextMenuPlanner.buildSidebarMenu(context: context)
+            ContextMenuRenderer.populate(menu: menu, with: nodes) { [weak self] action in
+                self?.handleSidebarMenuAction(action, url: node.url, pinnedID: nil)
+            }
+        }
     }
 
-    private func buildTreeMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.addItem(withTitle: "在新标签页打开", action: #selector(treeMenuOpenInNewTab), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "固定到快速访问 / 取消固定", action: #selector(treeMenuTogglePin), keyEquivalent: "").target = self
-        return menu
+    private func handleSidebarMenuAction(_ action: ContextMenuActionID, url: URL, pinnedID: UUID?) {
+        switch action {
+        case .open:
+            onSelectURL?(url)
+        case .openInNewTab:
+            onOpenInNewTab?(url)
+        case .openInOtherPane:
+            onOpenInOtherPane?(url)
+        case .getInfo:
+            onShowInfo?(url)
+        case .revealInFinder:
+            onRevealInFinder?(url)
+        case .openTerminal:
+            onOpenTerminal?(url)
+        case .copyPath:
+            onCopyPath?(url)
+        case .compress:
+            onCompress?(url)
+        case .unpinQuickAccess:
+            if let pinnedID {
+                QuickAccessStore.shared.unpin(id: pinnedID)
+            } else {
+                QuickAccessStore.shared.unpin(url)
+            }
+        case .togglePin:
+            if let onTogglePin {
+                onTogglePin(url)
+            } else {
+                QuickAccessStore.shared.togglePin(url)
+            }
+        default:
+            break
+        }
     }
 
     @objc private func handlePinCurrent() {
         onPinCurrentDirectory?()
-    }
-
-    @objc private func quickMenuOpenInNewTab() {
-        let row = quickTableView.clickedRow
-        let items = QuickAccessStore.shared.items
-        guard row >= 0 && row < items.count else { return }
-        onOpenInNewTab?(items[row].url)
-    }
-
-    @objc private func quickMenuUnpin() {
-        let row = quickTableView.clickedRow
-        let items = QuickAccessStore.shared.items
-        guard row >= 0 && row < items.count else { return }
-        QuickAccessStore.shared.unpin(id: items[row].id)
-    }
-
-    @objc private func treeMenuOpenInNewTab() {
-        let row = outlineView.clickedRow
-        guard row >= 0, let node = outlineView.item(atRow: row) as? DirectoryTreeNode else { return }
-        onOpenInNewTab?(node.url)
-    }
-
-    @objc private func treeMenuTogglePin() {
-        let row = outlineView.clickedRow
-        guard row >= 0, let node = outlineView.item(atRow: row) as? DirectoryTreeNode else { return }
-        QuickAccessStore.shared.togglePin(node.url)
     }
 
     // MARK: - Quick Access NSTableViewDataSource / Delegate

@@ -172,6 +172,76 @@ final class FileSystemService: Sendable {
         return trashed
     }
 
+    /// 永久立即删除指定文件/文件夹（不经过废纸篓）
+    func deleteItemsImmediately(_ urls: [URL]) throws {
+        for url in urls {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                throw FileSystemError.operationFailed("立即删除失败（\(url.lastPathComponent)）：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 原地制作副本（支持单选/多选，自动避重名）
+    func duplicateItems(_ urls: [URL]) async throws -> [URL] {
+        let normalized = urls.map(\.standardizedFileURL)
+        return try await Task.detached(priority: .userInitiated) {
+            var created: [URL] = []
+            created.reserveCapacity(normalized.count)
+            for source in normalized {
+                try Task.checkCancellation()
+                let parent = source.deletingLastPathComponent().standardizedFileURL
+                let target = self.uniqueDestinationURL(for: source, in: parent)
+                do {
+                    try FileManager.default.copyItem(at: source, to: target)
+                    created.append(target)
+                } catch {
+                    throw FileSystemError.operationFailed("制作副本失败（\(source.lastPathComponent)）：\(error.localizedDescription)")
+                }
+            }
+            return created
+        }.value
+    }
+
+    /// 异步计算单个文件或整个目录树的大小及包含项数（支持 Task 取消）
+    func calculateSize(at url: URL) async -> (bytes: Int64, itemCount: Int) {
+        let target = url.standardizedFileURL
+        return await Task.detached(priority: .utility) {
+            Self.calculateSizeSync(at: target)
+        }.value
+    }
+
+    private static func calculateSizeSync(at target: URL) -> (bytes: Int64, itemCount: Int) {
+        let fm = FileManager.default
+        let vals = try? target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
+        if vals?.isSymbolicLink == true || vals?.isDirectory != true {
+            return (Int64(vals?.fileSize ?? 0), 1)
+        }
+
+        var totalBytes: Int64 = 0
+        var count = 0
+        guard let enumerator = fm.enumerator(
+            at: target,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey],
+            options: [],
+            errorHandler: { _, _ in true }
+        ) else {
+            return (0, 0)
+        }
+
+        while let item = enumerator.nextObject() {
+            if Task.isCancelled { break }
+            guard let fileURL = item as? URL else { continue }
+            count += 1
+            let childVals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
+            if childVals?.isSymbolicLink != true, childVals?.isRegularFile == true, let size = childVals?.fileSize {
+                totalBytes += Int64(size)
+            }
+        }
+        return (totalBytes, count)
+    }
+
     /// 唯一目标路径生成器（用于同目录副本或「保留两者」）
     func uniqueDestinationURL(for sourceURL: URL, in directory: URL, suffix: String = "副本") -> URL {
         let fm = FileManager.default
@@ -279,6 +349,69 @@ final class FileSystemService: Sendable {
     @MainActor
     func openFile(_ url: URL) {
         NSWorkspace.shared.open(url)
+    }
+
+    @MainActor
+    func openFiles(_ urls: [URL], withApplicationAt appURL: URL) {
+        guard !urls.isEmpty else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: config)
+    }
+
+    @MainActor
+    func openWithApplications(for url: URL) -> [OpenWithAppInfo] {
+        let workspace = NSWorkspace.shared
+        let defaultURL = workspace.urlForApplication(toOpen: url)?.standardizedFileURL
+        let rawApps = workspace.urlsForApplications(toOpen: url).map(\.standardizedFileURL)
+
+        var seenPaths = Set<String>()
+        var defaultEntry: OpenWithAppInfo?
+        var otherEntries: [OpenWithAppInfo] = []
+
+        func makeDisplayName(for appURL: URL) -> String {
+            let raw = FileManager.default.displayName(atPath: appURL.path)
+            if raw.lowercased().hasSuffix(".app") {
+                return String(raw.dropLast(4))
+            }
+            return raw
+        }
+
+        if let defaultURL {
+            seenPaths.insert(defaultURL.path)
+            defaultEntry = OpenWithAppInfo(
+                url: defaultURL,
+                displayName: makeDisplayName(for: defaultURL),
+                isDefault: true
+            )
+        }
+
+        for appURL in rawApps where seenPaths.insert(appURL.path).inserted {
+            otherEntries.append(OpenWithAppInfo(
+                url: appURL,
+                displayName: makeDisplayName(for: appURL),
+                isDefault: false
+            ))
+        }
+
+        otherEntries.sort {
+            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+        }
+
+        if let defaultEntry {
+            return [defaultEntry] + otherEntries
+        }
+        return otherEntries
+    }
+
+    @MainActor
+    func revealInFinder(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls.map(\.standardizedFileURL))
+    }
+
+    @MainActor
+    func openFolderInFinder(_ directoryURL: URL) {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: directoryURL.standardizedFileURL.path)
     }
 
     @MainActor
